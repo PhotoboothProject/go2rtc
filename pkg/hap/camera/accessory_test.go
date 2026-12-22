@@ -1,12 +1,24 @@
 package camera
 
 import (
-	"encoding/base64"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/AlexxIT/go2rtc/pkg/hap"
-	"github.com/stretchr/testify/require"
 )
+
+func TestNilCharacter(t *testing.T) {
+	var res SetupEndpointsRequest
+	char := &hap.Character{}
+	err := char.ReadTLV8(&res)
+	if got := err; got == nil {
+		t.Fatalf("err = %v, want non-nil", got)
+	}
+	if !strings.Contains(err.Error(), "can't read value") {
+		t.Fatalf("strings.Contains(err.Error(), \"can't read value\") is false")
+	}
+}
 
 type testTLV8 struct {
 	name    string
@@ -17,27 +29,39 @@ type testTLV8 struct {
 }
 
 func (test testTLV8) run(t *testing.T) {
-	if test.actual == nil {
-		return
+	if test.actual == nil || test.expect == nil {
+		t.Fatal("missing test configuration")
 	}
 
 	src := &hap.Character{Value: test.value, Format: hap.FormatTLV8}
 	err := src.ReadTLV8(test.actual)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, test.expect, test.actual)
+	if want, got := test.expect, test.actual; !reflect.DeepEqual(got, want) {
+		t.Fatalf("test.actual = %v, want %v", got, want)
+	}
 
 	dst := &hap.Character{Format: hap.FormatTLV8}
 	err = dst.Write(test.actual)
-	require.Nil(t, err)
-
-	a, _ := base64.StdEncoding.DecodeString(test.value)
-	b, _ := base64.StdEncoding.DecodeString(dst.Value.(string))
-	t.Logf("%x\n", a)
-	t.Logf("%x\n", b)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !test.noequal {
-		require.Equal(t, test.value, dst.Value)
+		if want, got := test.value, dst.Value; !reflect.DeepEqual(got, want) {
+			t.Fatalf("dst.Value = %v, want %v", got, want)
+		}
+	}
+
+	// the encoded value must still decode to the same structure
+	again := reflect.New(reflect.TypeOf(test.actual).Elem()).Interface()
+	if err := dst.ReadTLV8(again); err != nil {
+		t.Fatal(err)
+	}
+	if want, got := test.expect, again; !reflect.DeepEqual(got, want) {
+		t.Fatalf("again = %v, want %v", got, want)
 	}
 }
 
@@ -54,19 +78,19 @@ func TestAqaraG3(t *testing.T) {
 		{
 			name:   "114",
 			value:  "AaoBAQACEQEBAQIBAAAAAgECAwEABAEAAwsBAoAHAgI4BAMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAkABAgK0AAMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAgAEAgIAAwMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAkABAgLwAAMBHg==",
-			actual: &SupportedVideoStreamConfig{},
-			expect: &SupportedVideoStreamConfig{
-				Codecs: []VideoCodec{
+			actual: &SupportedVideoStreamConfiguration{},
+			expect: &SupportedVideoStreamConfiguration{
+				Codecs: []VideoCodecConfiguration{
 					{
 						CodecType: VideoCodecTypeH264,
-						CodecParams: []VideoParams{
+						CodecParams: []VideoCodecParameters{
 							{
 								ProfileID:  []byte{VideoCodecProfileMain},
 								Level:      []byte{VideoCodecLevel31, VideoCodecLevel40},
 								CVOEnabled: []byte{0},
 							},
 						},
-						VideoAttrs: []VideoAttrs{
+						VideoAttrs: []VideoCodecAttributes{
 							{Width: 1920, Height: 1080, Framerate: 30},
 							{Width: 1280, Height: 720, Framerate: 30},
 							{Width: 640, Height: 360, Framerate: 30},
@@ -81,34 +105,36 @@ func TestAqaraG3(t *testing.T) {
 					},
 				},
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 		{
 			name:   "115",
 			value:  "AQ4BAQICCQEBAQIBAAMBAQIBAA==",
-			actual: &SupportedAudioStreamConfig{},
-			expect: &SupportedAudioStreamConfig{
-				Codecs: []AudioCodec{
+			actual: &SupportedAudioStreamConfiguration{},
+			expect: &SupportedAudioStreamConfiguration{
+				Codecs: []AudioCodecConfiguration{
 					{
 						CodecType: AudioCodecTypeAACELD,
-						CodecParams: []AudioParams{
+						CodecParams: []AudioCodecParameters{
 							{
-								Channels:   1,
-								Bitrate:    AudioCodecBitrateVariable,
-								SampleRate: []byte{AudioCodecSampleRate16Khz},
+								Channels:    1,
+								BitrateMode: AudioCodecBitrateVariable,
+								SampleRate:  []byte{AudioCodecSampleRate16Khz},
 							},
 						},
 					},
 				},
-				ComfortNoise: 0,
+				ComfortNoiseSupport: 0,
 			},
 		},
 		{
 			name:   "116",
 			value:  "AgEAAAACAQEAAAIBAg==",
-			actual: &SupportedRTPConfig{},
-			expect: &SupportedRTPConfig{
-				CryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoAES_CM_256_HMAC_SHA1_80, CryptoNone},
+			actual: &SupportedRTPConfiguration{},
+			expect: &SupportedRTPConfiguration{
+				SRTPCryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoAES_CM_256_HMAC_SHA1_80, CryptoDisabled},
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 	}
 	for _, test := range tests {
@@ -121,18 +147,18 @@ func TestHomebridge(t *testing.T) {
 		{
 			name:   "114",
 			value:  "AcUBAQACHQEBAAAAAQEBAAABAQICAQAAAAIBAQAAAgECAwEAAwsBAkABAgK0AAMBHgAAAwsBAkABAgLwAAMBDwAAAwsBAkABAgLwAAMBHgAAAwsBAuABAgIOAQMBHgAAAwsBAuABAgJoAQMBHgAAAwsBAoACAgJoAQMBHgAAAwsBAoACAgLgAQMBHgAAAwsBAgAFAgLQAgMBHgAAAwsBAgAFAgLAAwMBHgAAAwsBAoAHAgI4BAMBHgAAAwsBAkAGAgKwBAMBHg==",
-			actual: &SupportedVideoStreamConfig{},
-			expect: &SupportedVideoStreamConfig{
-				Codecs: []VideoCodec{
+			actual: &SupportedVideoStreamConfiguration{},
+			expect: &SupportedVideoStreamConfiguration{
+				Codecs: []VideoCodecConfiguration{
 					{
 						CodecType: VideoCodecTypeH264,
-						CodecParams: []VideoParams{
+						CodecParams: []VideoCodecParameters{
 							{
 								ProfileID: []byte{VideoCodecProfileConstrainedBaseline, VideoCodecProfileMain, VideoCodecProfileHigh},
 								Level:     []byte{VideoCodecLevel31, VideoCodecLevel32, VideoCodecLevel40},
 							},
 						},
-						VideoAttrs: []VideoAttrs{
+						VideoAttrs: []VideoCodecAttributes{
 
 							{Width: 320, Height: 180, Framerate: 30},
 							{Width: 320, Height: 240, Framerate: 15},
@@ -149,13 +175,14 @@ func TestHomebridge(t *testing.T) {
 					},
 				},
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 		{
 			name:   "116",
 			value:  "AgEA",
-			actual: &SupportedRTPConfig{},
-			expect: &SupportedRTPConfig{
-				CryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80},
+			actual: &SupportedRTPConfiguration{},
+			expect: &SupportedRTPConfiguration{
+				SRTPCryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80},
 			},
 		},
 	}
@@ -169,18 +196,18 @@ func TestScrypted(t *testing.T) {
 		{
 			name:   "114",
 			value:  "AVIBAQACEwEBAQIBAAAAAgEBAAACAQIDAQADCwECAA8CAnAIAwEeAAADCwECgAcCAjgEAwEeAAADCwECAAUCAtACAwEeAAADCwECQAECAvAAAwEP",
-			actual: &SupportedVideoStreamConfig{},
-			expect: &SupportedVideoStreamConfig{
-				Codecs: []VideoCodec{
+			actual: &SupportedVideoStreamConfiguration{},
+			expect: &SupportedVideoStreamConfiguration{
+				Codecs: []VideoCodecConfiguration{
 					{
 						CodecType: VideoCodecTypeH264,
-						CodecParams: []VideoParams{
+						CodecParams: []VideoCodecParameters{
 							{
 								ProfileID: []byte{VideoCodecProfileMain},
 								Level:     []byte{VideoCodecLevel31, VideoCodecLevel32, VideoCodecLevel40},
 							},
 						},
-						VideoAttrs: []VideoAttrs{
+						VideoAttrs: []VideoCodecAttributes{
 							{Width: 3840, Height: 2160, Framerate: 30},
 							{Width: 1920, Height: 1080, Framerate: 30},
 							{Width: 1280, Height: 720, Framerate: 30},
@@ -189,19 +216,20 @@ func TestScrypted(t *testing.T) {
 					},
 				},
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 		{
 			name:   "115",
 			value:  "AScBAQMCIgEBAQIBAAMBAAAAAwEAAAADAQEAAAMBAQAAAwECAAADAQICAQA=",
-			actual: &SupportedAudioStreamConfig{},
-			expect: &SupportedAudioStreamConfig{
-				Codecs: []AudioCodec{
+			actual: &SupportedAudioStreamConfiguration{},
+			expect: &SupportedAudioStreamConfiguration{
+				Codecs: []AudioCodecConfiguration{
 					{
 						CodecType: AudioCodecTypeOpus,
-						CodecParams: []AudioParams{
+						CodecParams: []AudioCodecParameters{
 							{
-								Channels: 1,
-								Bitrate:  AudioCodecBitrateVariable,
+								Channels:    1,
+								BitrateMode: AudioCodecBitrateVariable,
 								SampleRate: []byte{
 									AudioCodecSampleRate8Khz, AudioCodecSampleRate8Khz,
 									AudioCodecSampleRate16Khz, AudioCodecSampleRate16Khz,
@@ -211,16 +239,18 @@ func TestScrypted(t *testing.T) {
 						},
 					},
 				},
-				ComfortNoise: 0,
+				ComfortNoiseSupport: 0,
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 		{
 			name:   "116",
 			value:  "AgEAAAACAQI=",
-			actual: &SupportedRTPConfig{},
-			expect: &SupportedRTPConfig{
-				CryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoNone},
+			actual: &SupportedRTPConfiguration{},
+			expect: &SupportedRTPConfiguration{
+				SRTPCryptoType: []byte{CryptoAES_CM_128_HMAC_SHA1_80, CryptoDisabled},
 			},
+			noequal: true, // device uses 0x00 separators, Marshal writes 0xFF
 		},
 	}
 	for _, test := range tests {
@@ -231,12 +261,35 @@ func TestScrypted(t *testing.T) {
 func TestHass(t *testing.T) {
 	tests := []testTLV8{
 		{
-			name:  "114",
-			value: "AdABAQACFQMBAAEBAAEBAQEBAgIBAAIBAQIBAgMMAQJAAQICtAADAg8AAwwBAkABAgLwAAMCDwADDAECQAECArQAAwIeAAMMAQJAAQIC8AADAh4AAwwBAuABAgIOAQMCHgADDAEC4AECAmgBAwIeAAMMAQKAAgICaAEDAh4AAwwBAoACAgLgAQMCHgADDAECAAQCAkACAwIeAAMMAQIABAICAAMDAh4AAwwBAgAFAgLQAgMCHgADDAECAAUCAsADAwIeAAMMAQKABwICOAQDAh4A",
+			name:    "114",
+			value:   "AdABAQACFQMBAAEBAAEBAQEBAgIBAAIBAQIBAgMMAQJAAQICtAADAg8AAwwBAkABAgLwAAMCDwADDAECQAECArQAAwIeAAMMAQJAAQIC8AADAh4AAwwBAuABAgIOAQMCHgADDAEC4AECAmgBAwIeAAMMAQKAAgICaAEDAh4AAwwBAoACAgLgAQMCHgADDAECAAQCAkACAwIeAAMMAQIABAICAAMDAh4AAwwBAgAFAgLQAgMCHgADDAECAAUCAsADAwIeAAMMAQKABwICOAQDAh4A",
+			actual:  &SupportedVideoStreamConfiguration{},
+			noequal: true,
+			expect: &SupportedVideoStreamConfiguration{
+				Codecs: []VideoCodecConfiguration{{
+					CodecType: VideoCodecTypeH264,
+					CodecParams: []VideoCodecParameters{{
+						ProfileID: []byte{0, 1, 2}, Level: []byte{0, 1, 2},
+					}},
+					VideoAttrs: []VideoCodecAttributes{
+						{320, 180, 15}, {320, 240, 15}, {320, 180, 30}, {320, 240, 30},
+						{480, 270, 30}, {480, 360, 30}, {640, 360, 30}, {640, 480, 30},
+						{1024, 576, 30}, {1024, 768, 30}, {1280, 720, 30}, {1280, 960, 30}, {1920, 1080, 30},
+					},
+				}},
+			},
 		},
 		{
-			name:  "115",
-			value: "AQ4BAQMCCQEBAQIBAAMBAgEOAQEDAgkBAQECAQADAQECAQA=",
+			name:    "115",
+			value:   "AQ4BAQMCCQEBAQIBAAMBAgEOAQEDAgkBAQECAQADAQECAQA=",
+			actual:  &SupportedAudioStreamConfiguration{},
+			noequal: true,
+			expect: &SupportedAudioStreamConfiguration{
+				Codecs: []AudioCodecConfiguration{
+					{CodecType: AudioCodecTypeOpus, CodecParams: []AudioCodecParameters{{Channels: 1, SampleRate: []byte{2}}}},
+					{CodecType: AudioCodecTypeOpus, CodecParams: []AudioCodecParameters{{Channels: 1, SampleRate: []byte{1}}}},
+				},
+			},
 		},
 	}
 	for _, test := range tests {

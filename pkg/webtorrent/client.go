@@ -3,19 +3,21 @@ package webtorrent
 import (
 	"encoding/base64"
 	"fmt"
-	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/AlexxIT/go2rtc/pkg/webrtc"
-	"github.com/gorilla/websocket"
-	pion "github.com/pion/webrtc/v3"
 	"strconv"
 	"time"
+
+	"github.com/AlexxIT/go2rtc/pkg/core"
+	"github.com/AlexxIT/go2rtc/pkg/webrtc"
+	"github.com/AlexxIT/go2rtc/pkg/xnet/websocket"
+	pion "github.com/pion/webrtc/v4"
 )
 
 func NewClient(tracker, share, pwd string, pc *pion.PeerConnection) (*webrtc.Conn, error) {
 	// 1. Create WebRTC producer
 	prod := webrtc.NewConn(pc)
-	prod.Desc = "WebRTC/WebTorrent sync"
+	prod.FormatName = "webtorrent"
 	prod.Mode = core.ModeActiveProducer
+	prod.Protocol = "ws"
 
 	medias := []*core.Media{
 		{Kind: core.KindVideo, Direction: core.DirectionRecvonly},
@@ -39,7 +41,7 @@ func NewClient(tracker, share, pwd string, pc *pion.PeerConnection) (*webrtc.Con
 	enc := cipher.Encrypt([]byte(offer))
 
 	// 4. Connect to Tracker
-	ws, _, err := websocket.DefaultDialer.Dial(tracker, nil)
+	ws, err := websocket.Dial(tracker)
 	if err != nil {
 		return nil, err
 	}

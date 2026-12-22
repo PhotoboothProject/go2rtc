@@ -11,17 +11,13 @@ import (
 )
 
 type Consumer struct {
-	core.SuperConsumer
+	core.Connection
 	muxer *Muxer
 	wr    *core.WriteBuffer
 }
 
 func NewConsumer() *Consumer {
-	c := &Consumer{
-		muxer: NewMuxer(),
-		wr:    core.NewWriteBuffer(nil),
-	}
-	c.Medias = []*core.Media{
+	medias := []*core.Media{
 		{
 			Kind:      core.KindVideo,
 			Direction: core.DirectionSendonly,
@@ -38,7 +34,17 @@ func NewConsumer() *Consumer {
 			},
 		},
 	}
-	return c
+	wr := core.NewWriteBuffer(nil)
+	return &Consumer{
+		core.Connection{
+			ID:         core.NewID(),
+			FormatName: "mpegts",
+			Medias:     medias,
+			Transport:  wr,
+		},
+		NewMuxer(),
+		wr,
+	}
 }
 
 func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
@@ -46,7 +52,7 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 
 	switch track.Codec.Name {
 	case core.CodecH264:
-		pid := c.muxer.AddTrack(StreamTypeH264)
+		pid := c.muxer.AddTrack(StreamTypeH264, track.Codec.ClockRate)
 
 		sender.Handler = func(pkt *rtp.Packet) {
 			b := c.muxer.GetPayload(pid, pkt.Timestamp, pkt.Payload)
@@ -62,7 +68,7 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 		}
 
 	case core.CodecH265:
-		pid := c.muxer.AddTrack(StreamTypeH265)
+		pid := c.muxer.AddTrack(StreamTypeH265, track.Codec.ClockRate)
 
 		sender.Handler = func(pkt *rtp.Packet) {
 			b := c.muxer.GetPayload(pid, pkt.Timestamp, pkt.Payload)
@@ -73,17 +79,15 @@ func (c *Consumer) AddTrack(media *core.Media, codec *core.Codec, track *core.Re
 
 		if track.Codec.IsRTP() {
 			sender.Handler = h265.RTPDepay(track.Codec, sender.Handler)
+		} else {
+			sender.Handler = h265.RepairAVCC(track.Codec, sender.Handler)
 		}
 
 	case core.CodecAAC:
-		pid := c.muxer.AddTrack(StreamTypeAAC)
-
-		// convert timestamp to 90000Hz clock
-		dt := 90000 / float64(track.Codec.ClockRate)
+		pid := c.muxer.AddTrack(StreamTypeAAC, track.Codec.ClockRate)
 
 		sender.Handler = func(pkt *rtp.Packet) {
-			pts := uint32(float64(pkt.Timestamp) * dt)
-			b := c.muxer.GetPayload(pid, pts, pkt.Payload)
+			b := c.muxer.GetPayload(pid, pkt.Timestamp, pkt.Payload)
 			if n, err := c.wr.Write(b); err == nil {
 				c.Send += n
 			}
@@ -110,14 +114,9 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 	return c.wr.WriteTo(wr)
 }
 
-func (c *Consumer) Stop() error {
-	_ = c.SuperConsumer.Close()
-	return c.wr.Close()
-}
-
-func TimestampFromRTP(rtp *rtp.Packet, codec *core.Codec) {
-	if codec.ClockRate == ClockRate {
-		return
-	}
-	rtp.Timestamp = uint32(float64(rtp.Timestamp) / float64(codec.ClockRate) * ClockRate)
-}
+//func TimestampFromRTP(rtp *rtp.Packet, codec *core.Codec) {
+//	if codec.ClockRate == ClockRate {
+//		return
+//	}
+//	rtp.Timestamp = uint32(float64(rtp.Timestamp) / float64(codec.ClockRate) * ClockRate)
+//}

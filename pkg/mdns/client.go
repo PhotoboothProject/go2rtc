@@ -10,10 +10,13 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/miekg/dns" // awesome library for parsing mDNS records
+	"github.com/AlexxIT/go2rtc/pkg/xnet"
 )
 
-const ServiceHAP = "_hap._tcp.local." // HomeKit Accessory Protocol
+const (
+	ServiceDNSSD = "_services._dns-sd._udp.local."
+	ServiceHAP   = "_hap._tcp.local." // HomeKit Accessory Protocol
+)
 
 type ServiceEntry struct {
 	Name string            `json:"name,omitempty"`
@@ -68,6 +71,7 @@ var MulticastAddr = &net.UDPAddr{
 
 const sendTimeout = time.Millisecond * 505
 const respTimeout = time.Second * 3
+const mdnsReceiveSize = 9000 // Room for a full-sized mDNS datagram (RFC 6762, Section 17).
 
 // BasicDiscovery - default golang Multicast UDP listener.
 // Does not work well with multiple interfaces.
@@ -132,7 +136,7 @@ func Query(host, service string) (entry *ServiceEntry, err error) {
 
 	err = br.Browse(func(en *ServiceEntry) bool {
 		entry = en
-		return true
+		return en.Complete()
 	})
 
 	return
@@ -153,6 +157,7 @@ type Browser struct {
 	Service string
 
 	Addr  net.Addr
+	Nets  []*net.IPNet
 	Recv  net.PacketConn
 	Sends []net.PacketConn
 
@@ -165,7 +170,7 @@ type Browser struct {
 // Receiver will get multicast responses on senders requests.
 func (b *Browser) ListenMulticastUDP() error {
 	// 1. Collect IPv4 interfaces
-	ip4s, err := InterfacesIP4()
+	nets, err := xnet.IPNets(nil)
 	if err != nil {
 		return err
 	}
@@ -182,16 +187,20 @@ func (b *Browser) ListenMulticastUDP() error {
 
 	ctx := context.Background()
 
-	for _, ip4 := range ip4s {
-		conn, err := lc1.ListenPacket(ctx, "udp4", ip4.String()+":5353") // same port important
+	bindErrs := []error{errors.New("no interfaces for listen")}
+
+	for _, ipn := range nets {
+		conn, err := lc1.ListenPacket(ctx, "udp4", ipn.IP.String()+":5353") // same port important
 		if err != nil {
+			bindErrs = append(bindErrs, fmt.Errorf("%s: %w", ipn.IP, err))
 			continue
 		}
+		b.Nets = append(b.Nets, ipn)
 		b.Sends = append(b.Sends, conn)
 	}
 
 	if b.Sends == nil {
-		return errors.New("no interfaces for listen")
+		return errors.Join(bindErrs...)
 	}
 
 	// 3. Create receiver
@@ -220,18 +229,17 @@ func (b *Browser) ListenMulticastUDP() error {
 	}
 
 	b.Recv, err = lc2.ListenPacket(ctx, "udp4", ":5353")
+	if err != nil {
+		_ = b.Close()
+		b.Nets = nil
+		b.Sends = nil
+	}
 
 	return err
 }
 
 func (b *Browser) Browse(onentry func(*ServiceEntry) bool) error {
-	msg := &dns.Msg{
-		Question: []dns.Question{
-			{Name: b.Service, Qtype: dns.TypePTR, Qclass: dns.ClassINET},
-		},
-	}
-
-	query, err := msg.Pack()
+	query, err := packDNSQuery(b.Service)
 	if err != nil {
 		return err
 	}
@@ -251,35 +259,42 @@ func (b *Browser) Browse(onentry func(*ServiceEntry) bool) error {
 		}
 	}()
 
-	processed := map[string]struct{}{"": {}}
+	service := absoluteDNSName(b.Service)
+	seen := make(map[string]struct{})
 
-	b2 := make([]byte, 1500)
+	buf := make([]byte, mdnsReceiveSize)
 	for {
 		// in the Hass docker network can receive same msg from different address
-		n, addr, err := b.Recv.ReadFrom(b2)
+		n, addr, err := b.Recv.ReadFrom(buf)
 		if err != nil {
 			break
 		}
 
-		if err = msg.Unpack(b2[:n]); err != nil {
+		msg, err := unpackDNSMessage(buf[:n])
+		if err != nil || msg.flags&dnsFlagQR == 0 {
 			continue
 		}
 
-		ptr := GetPTR(msg, b.Service)
+		for _, answer := range msg.answers {
+			// A zero TTL signals a goodbye (RFC 6762, Section 10.1).
+			if answer.typ != dnsTypePTR || answer.ttl == 0 || !equalDNSName(answer.name, service) {
+				continue
+			}
 
-		if _, ok := processed[ptr]; ok {
-			continue
-		}
+			key := foldDNSName(answer.ptr)
+			if _, ok := seen[key]; ok {
+				continue
+			}
 
-		ip := addr.(*net.UDPAddr).IP
+			entry := newServiceEntry(msg, answer.ptr, addr.(*net.UDPAddr).IP)
+			if entry.Complete() {
+				seen[key] = struct{}{}
+			}
 
-		for _, entry := range NewServiceEntries(msg, ip) {
 			if onentry(entry) {
 				return nil
 			}
 		}
-
-		processed[ptr] = struct{}{}
 	}
 
 	return nil
@@ -295,105 +310,60 @@ func (b *Browser) Close() error {
 	return nil
 }
 
-func GetPTR(msg *dns.Msg, service string) string {
-	for _, record := range msg.Answer {
-		if ptr, ok := record.(*dns.PTR); ok && ptr.Hdr.Name == service {
-			return ptr.Ptr
-		}
-	}
-	return ""
-}
-
-func NewServiceEntries(msg *dns.Msg, ip net.IP) (entries []*ServiceEntry) {
-	records := make([]dns.RR, 0, len(msg.Answer)+len(msg.Ns)+len(msg.Extra))
-	records = append(records, msg.Answer...)
-	records = append(records, msg.Ns...)
-	records = append(records, msg.Extra...)
-
+func newServiceEntry(msg *dnsMessage, ptr string, senderIP net.IP) *ServiceEntry {
 	// PTR ptr=SomeName._hap._tcp.local. hdr=_hap._tcp.local.
 	// TXT txt=...                       hdr=SomeName._hap._tcp.local.
 	// SRV target=SomeName.local.        hdr=SomeName._hap._tcp.local.
 	// A   a=192.168.1.123               hdr=SomeName.local.
 
-	for _, record := range records {
-		ptr, ok := record.(*dns.PTR)
-		if !ok {
-			continue
-		}
+	// The first label of the PTR target contains the entire instance name.
+	entry := &ServiceEntry{Name: firstDNSLabel(ptr)}
+	sections := [][]dnsRecord{msg.answers, msg.authority, msg.extra}
 
-		entry := &ServiceEntry{}
-
-		if i := strings.IndexByte(ptr.Ptr, '.'); i > 0 {
-			entry.Name = strings.ReplaceAll(ptr.Ptr[:i], `\ `, " ")
-		}
-
-		var txt *dns.TXT
-		var srv *dns.SRV
-		var a *dns.A
-
-		for _, record = range records {
-			if txt, ok = record.(*dns.TXT); ok && txt.Hdr.Name == ptr.Ptr {
-				entry.Info = make(map[string]string, len(txt.Txt))
-				for _, s := range txt.Txt {
-					k, v, _ := strings.Cut(s, "=")
-					entry.Info[k] = v
-				}
-				break
+	if txt := findDNSRecord(sections, dnsTypeTXT, ptr); txt != nil {
+		// An empty TXT record still counts as received for Complete.
+		entry.Info = make(map[string]string, len(txt.txt))
+		for _, text := range txt.txt {
+			// DNS-SD encodes an empty TXT record as one empty string (RFC 6763).
+			if text == "" {
+				continue
 			}
+			key, value, _ := strings.Cut(text, "=")
+			entry.Info[key] = value
 		}
-
-		for _, record = range records {
-			if srv, ok = record.(*dns.SRV); ok && srv.Hdr.Name == ptr.Ptr {
-				entry.Port = srv.Port
-
-				for _, record = range records {
-					if a, ok = record.(*dns.A); ok && a.Hdr.Name == srv.Target {
-						// device can send multiple IP addresses (ex. Homebridge)
-						// use first IP from the list or same IP from sender
-						if entry.IP == nil || ip.Equal(a.A) {
-							entry.IP = a.A
-						}
-					}
-				}
-				break
-			}
-		}
-
-		entries = append(entries, entry)
 	}
 
-	return
+	srv := findDNSRecord(sections, dnsTypeSRV, ptr)
+	if srv == nil {
+		return entry
+	}
+	entry.Port = srv.port
+
+	for _, records := range sections {
+		for _, address := range records {
+			// A zero TTL signals a goodbye (RFC 6762, Section 10.1).
+			if address.typ != dnsTypeA || address.ttl == 0 || !equalDNSName(address.name, srv.target) {
+				continue
+			}
+			// Prefer the sender's address and fall back to the first match.
+			if entry.IP == nil || senderIP.Equal(address.ip) {
+				entry.IP = address.ip
+			}
+		}
+	}
+
+	return entry
 }
 
-func InterfacesIP4() ([]net.IP, error) {
-	intfs, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-
-	var ips []net.IP
-
-loop:
-	for _, intf := range intfs {
-		if intf.Flags&net.FlagUp == 0 || intf.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-
-		addrs, err := intf.Addrs()
-		if err != nil {
-			continue
-		}
-
-		for _, addr := range addrs {
-			switch v := addr.(type) {
-			case *net.IPNet:
-				if ip := v.IP.To4(); ip != nil {
-					ips = append(ips, ip)
-					continue loop
-				}
+func findDNSRecord(sections [][]dnsRecord, typ uint16, name string) *dnsRecord {
+	for _, records := range sections {
+		for i := range records {
+			record := &records[i]
+			// A zero TTL signals a goodbye (RFC 6762, Section 10.1).
+			if record.typ == typ && record.ttl != 0 && equalDNSName(record.name, name) {
+				return record
 			}
 		}
 	}
-
-	return ips, nil
+	return nil
 }

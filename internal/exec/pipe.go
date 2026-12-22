@@ -1,30 +1,12 @@
 package exec
 
-import (
-	"bufio"
-	"io"
-	"os/exec"
+import "github.com/AlexxIT/go2rtc/pkg/exec"
 
-	"github.com/AlexxIT/go2rtc/pkg/core"
-)
-
-// PipeCloser - return StdoutPipe that Kill cmd on Close call
-func PipeCloser(cmd *exec.Cmd) (io.ReadCloser, error) {
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-
-	// add buffer for pipe reader to reduce syscall
-	return pipeCloser{bufio.NewReaderSize(stdout, core.BufferSize), stdout, cmd}, nil
+// Closing stdin must not close the process or discard unread stdout.
+type pipeInput struct {
+	*exec.Process
 }
 
-type pipeCloser struct {
-	io.Reader
-	io.Closer
-	cmd *exec.Cmd
-}
-
-func (p pipeCloser) Close() error {
-	return core.Any(p.Closer.Close(), p.cmd.Process.Kill(), p.cmd.Wait())
+func (p pipeInput) Close() error {
+	return p.CloseStdin()
 }

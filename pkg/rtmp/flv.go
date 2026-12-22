@@ -1,11 +1,10 @@
 package rtmp
 
 import (
-	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/flv"
 )
 
-func (c *Conn) Producer() (core.Producer, error) {
+func (c *Conn) Producer() (*flv.Producer, error) {
 	c.rdBuf = []byte{
 		'F', 'L', 'V', // signature
 		1,          // version
@@ -13,7 +12,17 @@ func (c *Conn) Producer() (core.Producer, error) {
 		0, 0, 0, 9, // header size
 	}
 
-	return flv.Open(c)
+	prod, err := flv.Open(c)
+	if err != nil {
+		return nil, err
+	}
+
+	prod.FormatName = "rtmp"
+	prod.Protocol = "rtmp"
+	prod.RemoteAddr = c.conn.RemoteAddr().String()
+	prod.URL = c.url
+
+	return prod, nil
 }
 
 // Read - convert RTMP to FLV format
@@ -46,7 +55,7 @@ func (c *Conn) Read(p []byte) (n int, err error) {
 }
 
 func encodeFLV(b []byte, msgType byte, time uint32, payload []byte) {
-	_ = b[4+11]
+	_ = b[4+10] // bounds check hint to compiler; see golang.org/issue/14808
 
 	b[0] = 0
 	b[1] = 0

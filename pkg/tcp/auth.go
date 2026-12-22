@@ -2,6 +2,8 @@ package tcp
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -85,14 +87,14 @@ func (a *Auth) Write(req *Request) {
 	}
 }
 
-func (a *Auth) Validate(req *Request) bool {
+func (a *Auth) Validate(req *Request) (valid, empty bool) {
 	if a == nil {
-		return true
+		return true, true
 	}
 
 	header := req.Header.Get("Authorization")
 	if header == "" {
-		return false
+		return false, true
 	}
 
 	if a.Method == AuthUnknown {
@@ -100,7 +102,9 @@ func (a *Auth) Validate(req *Request) bool {
 		a.header = "Basic " + B64(a.user, a.pass)
 	}
 
-	return header == a.header
+	got := sha256.Sum256([]byte(header))
+	want := sha256.Sum256([]byte(a.header))
+	return subtle.ConstantTimeCompare(got[:], want[:]) == 1, false
 }
 
 func (a *Auth) ReadNone(res *Response) bool {
@@ -110,6 +114,10 @@ func (a *Auth) ReadNone(res *Response) bool {
 		return true
 	}
 	return false
+}
+
+func (a *Auth) UserInfo() *url.Userinfo {
+	return url.UserPassword(a.user, a.pass)
 }
 
 func Between(s, sub1, sub2 string) string {

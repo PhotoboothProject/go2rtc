@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/pion/ice/v2"
+	"github.com/pion/ice/v4"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/stun"
-	"github.com/pion/webrtc/v3"
+	"github.com/pion/stun/v4"
+	"github.com/pion/webrtc/v4"
 )
 
 func UnmarshalMedias(descriptions []*sdp.MediaDescription) (medias []*core.Media) {
@@ -29,6 +29,10 @@ func UnmarshalMedias(descriptions []*sdp.MediaDescription) (medias []*core.Media
 			}
 
 			media := core.UnmarshalMedia(md)
+
+			// Filter both directions before cloning a sendrecv media.
+			media.Codecs = SkipNonMediaCodecs(media.Codecs)
+
 			switch media.Direction {
 			case core.DirectionSendRecv:
 				media.Direction = core.DirectionRecvonly
@@ -47,6 +51,10 @@ func UnmarshalMedias(descriptions []*sdp.MediaDescription) (medias []*core.Media
 				continue
 			}
 
+			// Outgoing audio can use the built-in converter. Keep the actual
+			// SDP codecs and payload types, including on renegotiation.
+			media.AllowTranscode = media.Kind == core.KindAudio && media.Direction == core.DirectionSendonly
+
 			medias = append(medias, media)
 		}
 	}
@@ -54,60 +62,19 @@ func UnmarshalMedias(descriptions []*sdp.MediaDescription) (medias []*core.Media
 	return
 }
 
-// WithResampling - will add for consumer: PCMA/0, PCMU/0, PCM/0, PCML/0
-// so it can add resampling for PCMA/PCMU and repack for PCM/PCML
-func WithResampling(medias []*core.Media) []*core.Media {
-	for _, media := range medias {
-		if media.Kind != core.KindAudio || media.Direction != core.DirectionSendonly {
+func SkipNonMediaCodecs(input []*core.Codec) (output []*core.Codec) {
+	for _, codec := range input {
+		switch codec.Name {
+		case "RTX", "RED", "ULPFEC", "FLEXFEC-03":
 			continue
+		case "CN", "TELEPHONE-EVENT":
+			continue // https://datatracker.ietf.org/doc/html/rfc7874
 		}
-
-		var pcma, pcmu, pcm, pcml *core.Codec
-
-		for _, codec := range media.Codecs {
-			switch codec.Name {
-			case core.CodecPCMA:
-				if codec.ClockRate != 0 {
-					pcma = codec
-				} else {
-					pcma = nil
-				}
-			case core.CodecPCMU:
-				if codec.ClockRate != 0 {
-					pcmu = codec
-				} else {
-					pcmu = nil
-				}
-			case core.CodecPCM:
-				pcm = codec
-			case core.CodecPCML:
-				pcml = codec
-			}
-		}
-
-		if pcma != nil {
-			pcma = pcma.Clone()
-			pcma.ClockRate = 0 // reset clock rate so will match any
-			media.Codecs = append(media.Codecs, pcma)
-		}
-		if pcmu != nil {
-			pcmu = pcmu.Clone()
-			pcmu.ClockRate = 0
-			media.Codecs = append(media.Codecs, pcmu)
-		}
-		if pcma != nil && pcm == nil {
-			pcm = pcma.Clone()
-			pcm.Name = core.CodecPCM
-			media.Codecs = append(media.Codecs, pcm)
-		}
-		if pcma != nil && pcml == nil {
-			pcml = pcma.Clone()
-			pcml.Name = core.CodecPCML
-			media.Codecs = append(media.Codecs, pcml)
-		}
+		// VP8, VP9, H264, H265, AV1
+		// OPUS, G722, PCMU, PCMA
+		output = append(output, codec)
 	}
-
-	return medias
+	return
 }
 
 func NewCandidate(network, address string) (string, error) {
@@ -167,8 +134,8 @@ func LookupIP(address string) (string, error) {
 }
 
 // GetPublicIP example from https://github.com/pion/stun
-func GetPublicIP() (net.IP, error) {
-	conn, err := net.Dial("udp", "stun.l.google.com:19302")
+func GetPublicIP(address string) (net.IP, error) {
+	conn, err := net.DialTimeout("udp", address, 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -207,18 +174,19 @@ func GetPublicIP() (net.IP, error) {
 var cachedIP net.IP
 var cachedTS time.Time
 
-func GetCachedPublicIP() (net.IP, error) {
-	now := time.Now()
-	if now.After(cachedTS) {
-		newIP, err := GetPublicIP()
-		if err == nil {
-			cachedIP = newIP
-			cachedTS = now.Add(time.Minute * 5)
-		} else if cachedIP == nil {
-			return nil, err
+func GetCachedPublicIP(stuns ...string) (net.IP, error) {
+	if now := time.Now(); now.After(cachedTS) {
+		for _, addr := range stuns {
+			if ip, _ := GetPublicIP(addr); ip != nil {
+				cachedIP = ip
+				cachedTS = now.Add(time.Minute * 5)
+				return ip, nil
+			}
 		}
 	}
-
+	if cachedIP == nil {
+		return nil, errors.New("webrtc: can't get public IP")
+	}
 	return cachedIP, nil
 }
 
@@ -252,41 +220,48 @@ func MimeType(codec *core.Codec) string {
 	case core.CodecG722:
 		return webrtc.MimeTypeG722
 	}
-	panic("not implemented")
+	return ""
 }
 
-// 4.1.2.2.  Guidelines for Choosing Type and Local Preferences
-// The RECOMMENDED values are 126 for host candidates, 100
-// for server reflexive candidates, 110 for peer reflexive candidates,
-// and 0 for relayed candidates.
-
-const PriorityTypeHostUDP = (1 << 24) * int(126)
-const PriorityTypeHostTCP = (1 << 24) * int(126-27)
-const PriorityLocalUDP = (1 << 8) * int(65535)
-const PriorityLocalTCPPassive = (1 << 8) * int((1<<13)*4+8191)
-const PriorityComponentRTP = 1 * int(256-ice.ComponentRTP)
-
-func CandidateManualHostUDP(host, port string, offset int) string {
-	foundation := crc32.ChecksumIEEE([]byte("host" + host + "udp4"))
-	priority := PriorityTypeHostUDP + PriorityLocalUDP + PriorityComponentRTP + offset
-
+func CandidateICE(network, host, port string, priority uint32) string {
 	// 1. Foundation
 	// 2. Component, always 1 because RTP
-	// 3. udp or tcp
+	// 3. "udp" or "tcp"
 	// 4. Priority
 	// 5. Host - IP4 or IP6 or domain name
 	// 6. Port
-	// 7. typ host
-	return fmt.Sprintf("candidate:%d 1 udp %d %s %s typ host", foundation, priority, host, port)
+	// 7. "typ host"
+	foundation := crc32.ChecksumIEEE([]byte("host" + host + network + "4"))
+	s := fmt.Sprintf("candidate:%d 1 %s %d %s %s typ host", foundation, network, priority, host, port)
+	if network == "tcp" {
+		return s + " tcptype passive"
+	}
+	return s
 }
 
-func CandidateManualHostTCPPassive(host, port string, offset int) string {
-	foundation := crc32.ChecksumIEEE([]byte("host" + host + "tcp4"))
-	priority := PriorityTypeHostTCP + PriorityLocalTCPPassive + PriorityComponentRTP + offset
+// ICE candidate priority (RFC 8445, Section 5.1.2.1):
+// priority = (typePreference << 24) + (localPreference << 8) + (256 - componentID)
+// We always use component ID 1 (RTP), so the lowest byte is 0xFF.
+// https://www.rfc-editor.org/rfc/rfc8445#section-5.1.2.1
 
-	return fmt.Sprintf(
-		"candidate:%d 1 tcp %d %s %s typ host tcptype passive", foundation, priority, host, port,
-	)
+// PriorityHostUDP uses a low local preference to keep manual candidates
+// below automatically gathered candidates in Pion ICE v4.4.10+.
+const PriorityHostUDP uint32 = 126<<24 | 0x0000_FFFF
+
+// PriorityHostTCPPassive applies the same policy to passive TCP candidates.
+const PriorityHostTCPPassive uint32 = 99<<24 | 4<<21 | 0x0000_FFFF
+
+// CandidateHostPriority (lower indexes have a higher priority).
+func CandidateHostPriority(network string, index int) uint32 {
+	// Change the local preference, not the component (always RTP).
+	offset := uint32(index) << 8
+	switch network {
+	case "udp":
+		return PriorityHostUDP - offset
+	case "tcp":
+		return PriorityHostTCPPassive - offset
+	}
+	return 0
 }
 
 func UnmarshalICEServers(b []byte) ([]webrtc.ICEServer, error) {
@@ -309,8 +284,12 @@ func UnmarshalICEServers(b []byte) ([]webrtc.ICEServer, error) {
 		}
 
 		switch v := src[i].URLs.(type) {
-		case []string:
-			srv.URLs = v
+		case []any:
+			for _, u := range v {
+				if s, ok := u.(string); ok {
+					srv.URLs = append(srv.URLs, s)
+				}
+			}
 		case string:
 			srv.URLs = []string{v}
 		}

@@ -1,7 +1,10 @@
 package mp4
 
 import (
+	"context"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -12,7 +15,6 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/streams"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/mp4"
-	"github.com/AlexxIT/go2rtc/pkg/tcp"
 	"github.com/rs/zerolog"
 )
 
@@ -24,10 +26,15 @@ func Init() {
 
 	api.HandleFunc("api/frame.mp4", handlerKeyframe)
 	api.HandleFunc("api/stream.mp4", handlerMP4)
+
+	streams.HandleOutputFunc("mp4", outputMP4)
 }
 
 var log zerolog.Logger
 
+const keyframeTimeout = 15 * time.Second
+
+// noinspection DuplicatedCode
 func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
 	// Chrome 105 does two requests: without Range and with `Range: bytes=0-`
 	ua := r.UserAgent()
@@ -55,10 +62,26 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context() // handle when the client drops the connection
+
+	if timeout := core.ParseDuration(query.Get("timeout"), keyframeTimeout); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	go func() {
+		<-ctx.Done()
+		stream.RemoveConsumer(cons)
+	}()
+
 	once := &core.OnceBuffer{} // init and first frame
 	_, _ = cons.WriteTo(once)
 
-	stream.RemoveConsumer(cons)
+	if once.Len() == 0 {
+		http.Error(w, "can't get frame", http.StatusInternalServerError)
+		return
+	}
 
 	// Apple Safari won't show frame without length
 	header := w.Header()
@@ -91,8 +114,7 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	src := query.Get("src")
-	stream := streams.Get(src)
+	stream, _ := streams.GetOrPatch(query)
 	if stream == nil {
 		http.Error(w, api.StreamNotFound, http.StatusNotFound)
 		return
@@ -100,9 +122,9 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
 
 	medias := mp4.ParseQuery(r.URL.Query())
 	cons := mp4.NewConsumer(medias)
-	cons.Type = "MP4/HTTP active consumer"
-	cons.RemoteAddr = tcp.RemoteAddr(r)
-	cons.UserAgent = r.UserAgent()
+	cons.FormatName = "mp4"
+	cons.Protocol = "http"
+	cons.WithRequest(r)
 
 	if err := stream.AddConsumer(cons); err != nil {
 		log.Error().Err(err).Caller().Send()
@@ -128,20 +150,32 @@ func handlerMP4(w http.ResponseWriter, r *http.Request) {
 		header.Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	}
 
-	var duration *time.Timer
-	if s := query.Get("duration"); s != "" {
-		if i, _ := strconv.Atoi(s); i > 0 {
-			duration = time.AfterFunc(time.Second*time.Duration(i), func() {
-				_ = cons.Stop()
-			})
-		}
+	ctx := r.Context() // handle when the client drops the connection
+
+	if timeout := core.ParseDuration(query.Get("duration"), 0); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
+
+	go func() {
+		<-ctx.Done()
+		stream.RemoveConsumer(cons)
+	}()
 
 	_, _ = cons.WriteTo(w)
+}
 
-	stream.RemoveConsumer(cons)
-
-	if duration != nil {
-		duration.Stop()
+// outputMP4 writes fragmented MP4 to stdout without a seekable writer.
+func outputMP4(stream *streams.Stream, query url.Values, _ io.ReadCloser, w io.WriteCloser) error {
+	cons := mp4.NewConsumer(mp4.ParseQuery(query))
+	cons.FormatName = "mp4"
+	cons.Protocol = "pipe"
+	if err := stream.AddConsumer(cons); err != nil {
+		return err
 	}
+	defer stream.RemoveConsumer(cons)
+
+	_, err := cons.WriteTo(w)
+	return err
 }

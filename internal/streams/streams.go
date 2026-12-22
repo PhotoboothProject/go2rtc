@@ -1,9 +1,9 @@
 package streams
 
 import (
-	"net/http"
+	"errors"
+	"maps"
 	"net/url"
-	"regexp"
 	"sync"
 	"time"
 
@@ -14,8 +14,9 @@ import (
 
 func Init() {
 	var cfg struct {
-		Streams map[string]any `yaml:"streams"`
-		Publish map[string]any `yaml:"publish"`
+		Streams map[string]any    `yaml:"streams"`
+		Publish map[string]any    `yaml:"publish"`
+		Preload map[string]string `yaml:"preload"`
 	}
 
 	app.LoadConfig(&cfg)
@@ -26,39 +27,62 @@ func Init() {
 		streams[name] = NewStream(item)
 	}
 
-	api.HandleFunc("api/streams", streamsHandler)
+	api.HandleFunc("api/streams", apiStreams)
+	api.HandleFunc("api/streams.dot", apiStreamsDOT)
+	api.HandleFunc("api/preload", apiPreload)
+	api.HandleFunc("api/schemes", apiSchemes)
 
-	if cfg.Publish == nil {
+	if cfg.Publish == nil && cfg.Preload == nil {
 		return
 	}
 
 	time.AfterFunc(time.Second, func() {
+		// range for nil map is OK
 		for name, dst := range cfg.Publish {
 			if stream := Get(name); stream != nil {
 				Publish(stream, dst)
 			}
 		}
+		for name, rawQuery := range cfg.Preload {
+			if err := AddPreload(name, rawQuery); err != nil {
+				log.Error().Err(err).Caller().Send()
+			}
+		}
 	})
 }
 
-func Get(name string) *Stream {
-	return streams[name]
-}
+func New(name string, sources ...string) (*Stream, error) {
+	for _, source := range sources {
+		if !HasProducer(source) {
+			return nil, errors.New("streams: source not supported")
+		}
 
-var sanitize = regexp.MustCompile(`\s`)
-
-func New(name string, source string) *Stream {
-	// not allow creating dynamic streams with spaces in the source
-	if sanitize.MatchString(source) {
-		return nil
+		if err := Validate(source); err != nil {
+			return nil, err
+		}
 	}
 
-	stream := NewStream(source)
+	stream := NewStream(sources)
+
+	streamsMu.Lock()
 	streams[name] = stream
-	return stream
+	streamsMu.Unlock()
+
+	return stream, nil
 }
 
-func Patch(name string, source string) *Stream {
+func Patch(name string, source string) (*Stream, error) {
+	stream, update, err := patchStream(name, source)
+	if update {
+		// Do not hold streamsMu while acquiring stream or producer locks.
+		stream.SetSource(source)
+	}
+	return stream, err
+}
+
+// patchStream resolves aliases or creates a stream under the registry lock.
+// update is true when the source of an existing stream needs to change.
+func patchStream(name, source string) (*Stream, bool, error) {
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
 
@@ -70,7 +94,7 @@ func Patch(name string, source string) *Stream {
 				// link (alias) streams[name] to streams[rtspName]
 				streams[name] = stream
 			}
-			return stream
+			return stream, false, nil
 		}
 	}
 
@@ -79,40 +103,43 @@ func Patch(name string, source string) *Stream {
 			// link (alias) streams[name] to streams[source]
 			streams[name] = stream
 		}
-		return stream
+		return stream, false, nil
 	}
 
 	// check if src has supported scheme
 	if !HasProducer(source) {
-		return nil
+		return nil, false, errors.New("streams: source not supported")
+	}
+
+	if err := Validate(source); err != nil {
+		return nil, false, err
 	}
 
 	// check an existing stream with this name
 	if stream, ok := streams[name]; ok {
-		stream.SetSource(source)
-		return stream
+		return stream, true, nil
 	}
 
 	// create new stream with this name
-	return New(name, source)
+	stream := NewStream(source)
+	streams[name] = stream
+	return stream, false, nil
 }
 
-func GetOrPatch(query url.Values) *Stream {
+func GetOrPatch(query url.Values) (*Stream, error) {
 	// check if src param exists
 	source := query.Get("src")
 	if source == "" {
-		return nil
+		return nil, errors.New("streams: source empty")
 	}
 
 	// check if src is stream name
-	if stream, ok := streams[source]; ok {
-		return stream
+	if stream := Get(source); stream != nil {
+		return stream, nil
 	}
 
 	// check if name param provided
 	if name := query.Get("name"); name != "" {
-		log.Info().Msgf("[streams] create new stream url=%s", source)
-
 		return Patch(name, source)
 	}
 
@@ -120,92 +147,59 @@ func GetOrPatch(query url.Values) *Stream {
 	return Patch(source, source)
 }
 
-func GetAll() (names []string) {
+var log zerolog.Logger
+
+// streams map
+
+var streams = map[string]*Stream{}
+var streamsMu sync.Mutex
+
+// snapshot copies the registry so callers can inspect streams without holding streamsMu.
+func snapshot() map[string]*Stream {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	return maps.Clone(streams)
+}
+
+func Get(name string) *Stream {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	return streams[name]
+}
+
+func Delete(name string) {
+	streamsMu.Lock()
+	defer streamsMu.Unlock()
+	delete(streams, name)
+}
+
+func GetAllNames() []string {
+	streamsMu.Lock()
+	names := make([]string, 0, len(streams))
 	for name := range streams {
 		names = append(names, name)
 	}
-	return
+	streamsMu.Unlock()
+	return names
 }
 
-func Streams() map[string]*Stream {
-	return streams
-}
-
-func Delete(id string) {
-	delete(streams, id)
-}
-
-func streamsHandler(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query()
-	src := query.Get("src")
-
-	// without source - return all streams list
-	if src == "" && r.Method != "POST" {
-		api.ResponseJSON(w, streams)
-		return
+func GetAllSources() map[string][]string {
+	all := snapshot()
+	sources := make(map[string][]string, len(all))
+	for name, stream := range all {
+		sources[name] = stream.Sources()
 	}
-
-	// Not sure about all this API. Should be rewrited...
-	switch r.Method {
-	case "GET":
-		api.ResponsePrettyJSON(w, streams[src])
-
-	case "PUT":
-		name := query.Get("name")
-		if name == "" {
-			name = src
-		}
-
-		if New(name, src) == nil {
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-
-		if err := app.PatchConfig(name, src, "streams"); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		}
-
-	case "PATCH":
-		name := query.Get("name")
-		if name == "" {
-			http.Error(w, "", http.StatusBadRequest)
-			return
-		}
-
-		// support {input} templates: https://github.com/AlexxIT/go2rtc#module-hass
-		if Patch(name, src) == nil {
-			http.Error(w, "", http.StatusBadRequest)
-		}
-
-	case "POST":
-		// with dst - redirect source to dst
-		if dst := query.Get("dst"); dst != "" {
-			if stream := Get(dst); stream != nil {
-				if err := stream.Play(src); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-				} else {
-					api.ResponseJSON(w, stream)
-				}
-			} else if stream = Get(src); stream != nil {
-				if err := stream.Publish(dst); err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-				}
-			} else {
-				http.Error(w, "", http.StatusNotFound)
-			}
-		} else {
-			http.Error(w, "", http.StatusBadRequest)
-		}
-
-	case "DELETE":
-		delete(streams, src)
-
-		if err := app.PatchConfig(src, nil, "streams"); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		}
-	}
+	return sources
 }
 
-var log zerolog.Logger
-var streams = map[string]*Stream{}
-var streamsMu sync.Mutex
+func Stop() {
+	var wg sync.WaitGroup
+	for _, stream := range snapshot() {
+		wg.Add(1)
+		go func(s *Stream) {
+			defer wg.Done()
+			s.Stop()
+		}(stream)
+	}
+	wg.Wait()
+}

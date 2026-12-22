@@ -1,10 +1,11 @@
 package tlv8
 
 import (
+	bytespkg "bytes"
 	"encoding/hex"
+	"reflect"
+	"strings"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
 func TestMarshal(t *testing.T) {
@@ -29,13 +30,19 @@ func TestMarshal(t *testing.T) {
 	}
 
 	b, err := Marshal(src)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var dst Struct
 	err = Unmarshal(b, &dst)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, src, dst)
+	if want, got := src, dst; !reflect.DeepEqual(got, want) {
+		t.Fatalf("dst = %v, want %v", got, want)
+	}
 }
 
 func TestBytes(t *testing.T) {
@@ -52,14 +59,22 @@ func TestBytes(t *testing.T) {
 	}
 
 	b, err := Marshal(src)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var dst Struct
 	err = Unmarshal(b, &dst)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, src, dst)
-	require.Equal(t, bytes, []byte(dst.String))
+	if want, got := src, dst; got != want {
+		t.Fatalf("dst = %v, want %v", got, want)
+	}
+	if want, got := bytes, []byte(dst.String); !((got == nil) == (want == nil) && bytespkg.Equal(got, want)) {
+		t.Fatalf("[]byte(dst.String) = %x, want %x", got, want)
+	}
 }
 
 func TestVideoCodecParams(t *testing.T) {
@@ -72,16 +87,25 @@ func TestVideoCodecParams(t *testing.T) {
 	}
 
 	src, err := hex.DecodeString("0101010201000000020102030100040100")
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var v VideoCodecParams
 	err = Unmarshal(src, &v)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	dst, err := Marshal(v)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, src, dst)
+	// Unmarshal accepts 0x00 separator, Marshal writes 0xFF
+	if got := hex.EncodeToString(dst); got != "010101020100ff00020102030100040100" {
+		t.Fatalf("hex.EncodeToString(dst) = %q, want %q", got, "010101020100ff00020102030100040100")
+	}
 }
 
 func TestInterface(t *testing.T) {
@@ -95,15 +119,113 @@ func TestInterface(t *testing.T) {
 	var v1 any = &src
 
 	b, err := Marshal(v1)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, []byte{1, 1, 1}, b)
+	if want, got := []byte{1, 1, 1}, b; !bytespkg.Equal(got, want) {
+		t.Fatalf("b = %x, want %x", got, want)
+	}
 
 	var dst Struct
 	var v2 any = &dst
 
 	err = Unmarshal(b, v2)
-	require.Nil(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	require.Equal(t, src, dst)
+	if want, got := src, dst; got != want {
+		t.Fatalf("dst = %v, want %v", got, want)
+	}
+}
+
+func TestSlice1(t *testing.T) {
+	var v struct {
+		VideoAttrs []struct {
+			Width     uint16 `tlv8:"1"`
+			Height    uint16 `tlv8:"2"`
+			Framerate uint8  `tlv8:"3"`
+		} `tlv8:"3"`
+	}
+
+	s := `030b010280070202380403011e ff00 030b010200050202d00203011e`
+	b1, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = Unmarshal(b1, &v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(v.VideoAttrs); got != 2 {
+		t.Fatalf("len(v.VideoAttrs) = %v, want %v", got, 2)
+	}
+
+	b2, err := Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want, got := b1, b2; !((got == nil) == (want == nil) && bytespkg.Equal(got, want)) {
+		t.Fatalf("b2 = %x, want %x", got, want)
+	}
+}
+
+func TestSlice2(t *testing.T) {
+	var v []struct {
+		Width     uint16 `tlv8:"1"`
+		Height    uint16 `tlv8:"2"`
+		Framerate uint8  `tlv8:"3"`
+	}
+
+	s := `010280070202380403011e ff00 010200050202d00203011e`
+	b1, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = Unmarshal(b1, &v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(v); got != 2 {
+		t.Fatalf("len(v) = %v, want %v", got, 2)
+	}
+
+	b2, err := Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if want, got := b1, b2; !((got == nil) == (want == nil) && bytespkg.Equal(got, want)) {
+		t.Fatalf("b2 = %x, want %x", got, want)
+	}
+}
+
+func FuzzUnmarshal(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{1, 1, 42, 2, 2, 1, 0, 5, 3, 'a', 'b', 'c'})
+	f.Add([]byte{2, 255, 1, 2})
+	f.Add([]byte{255, 0, 1, 1, 7})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 4<<10 {
+			return
+		}
+		var dst struct {
+			Byte   uint8   `tlv8:"1"`
+			Short  uint16  `tlv8:"2"`
+			Word   uint32  `tlv8:"3"`
+			Long   uint64  `tlv8:"4"`
+			Text   string  `tlv8:"5"`
+			Values []uint8 `tlv8:"6"`
+			Nested struct {
+				Value uint16 `tlv8:"1"`
+			} `tlv8:"7"`
+		}
+		_ = Unmarshal(data, &dst)
+	})
 }

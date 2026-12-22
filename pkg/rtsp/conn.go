@@ -2,6 +2,7 @@ package rtsp
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -9,53 +10,59 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/tcp"
-	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 )
 
 type Conn struct {
+	core.Connection
 	core.Listener
 
 	// public
 
 	Backchannel bool
+	Keepalive   int    // keepalive interval in seconds, 0 - auto, -1 - disabled
+	Keyframe    string // how video tracks request keyframes
 	Media       string
 	PacketSize  uint16
 	SessionName string
-	Timeout     int
+	Timeout     time.Duration
 	Transport   string // custom transport support, ex. RTSP over WebSocket
 
-	Medias    []*core.Media
-	UserAgent string
-	URL       *url.URL
+	URL *url.URL
 
 	// internal
 
-	auth      *tcp.Auth
-	conn      net.Conn
-	keepalive int
-	mode      core.Mode
-	playOK    bool
-	reader    *bufio.Reader
-	sequence  int
-	session   string
-	sdp       string
-	uri       string
+	auth        *tcp.Auth
+	backchannel *Conn // separate session for backchannel, added while playing
+	conn        net.Conn
+	keepalive   int
+	mode        core.Mode
+	playOK      atomic.Bool
+	playErr     error
+	reader      *bufio.Reader
+	redirects   int
+	sequence    int
+	session     string
+	uri         string
 
-	state   State
+	setupChannels map[*core.Media]byte // RTP channels negotiated by SETUP in this session
+
+	state   atomic.Uint32
 	stateMu sync.Mutex
+	writeMu sync.Mutex
 
-	receivers []*core.Receiver
-	senders   []*core.Sender
+	udpConn []*net.UDPConn
+	udpAddr []*net.UDPAddr
 
-	// stats
-
-	recv int
-	send int
+	keyframeNext atomic.Int64 // earliest time of the next RequestKeyframe
+	keyframeChan atomic.Uint32
+	keyframeSSRC atomic.Uint32
+	firSeq       atomic.Uint32
 }
 
 const (
@@ -77,7 +84,6 @@ func (s State) String() string {
 	case StateNone:
 		return "NONE"
 	case StateConn:
-
 		return "CONN"
 	case StateSetup:
 		return MethodSetup
@@ -88,192 +94,267 @@ func (s State) String() string {
 }
 
 const (
-	StateNone State = iota
+	StateNone = iota
 	StateConn
 	StateSetup
 	StatePlay
 )
 
+// SetTimeout configures the streaming read timeout before Start.
+func (c *Conn) SetTimeout(timeout time.Duration) {
+	c.Timeout = timeout
+}
+
 func (c *Conn) Handle() (err error) {
+	c.stateMu.Lock()
+	conn := c.conn
+	reader := c.reader
+	mode := c.mode
+	keepalive := c.keepalive
+	receivers := c.Receivers
+	udpConns := c.udpConn
+	c.stateMu.Unlock()
+
 	var timeout time.Duration
 
-	var keepaliveDT time.Duration
-	var keepaliveTS time.Time
-
-	switch c.mode {
+	switch mode {
 	case core.ModeActiveProducer:
-		if c.keepalive > 5 {
-			keepaliveDT = time.Duration(c.keepalive-5) * time.Second
-		} else {
+		var keepaliveDT time.Duration
+
+		switch {
+		case c.Keepalive > 0:
+			keepaliveDT = time.Duration(c.Keepalive) * time.Second
+		case c.Keepalive < 0:
+			// disabled: some servers break when they get a request while streaming
+		case keepalive > 5:
+			keepaliveDT = time.Duration(keepalive-5) * time.Second
+		default:
 			keepaliveDT = 25 * time.Second
 		}
-		keepaliveTS = time.Now().Add(keepaliveDT)
+
+		if keepaliveDT > 0 {
+			ctx, cancel := context.WithCancel(context.Background())
+			go c.handleKeepalive(ctx, keepaliveDT)
+			defer cancel()
+		}
 
 		if c.Timeout == 0 {
 			// polling frames from remote RTSP Server (ex Camera)
 			timeout = time.Second * 5
 
-			if len(c.receivers) == 0 {
+			if len(receivers) == 0 || c.Transport == "udp" {
 				// if we only send audio to camera
 				// https://github.com/AlexxIT/go2rtc/issues/659
 				timeout += keepaliveDT
 			}
 		} else {
-			timeout = time.Second * time.Duration(c.Timeout)
+			timeout = c.Timeout
 		}
 
 	case core.ModePassiveProducer:
 		// polling frames from remote RTSP Client (ex FFmpeg)
-		timeout = time.Second * 15
+		if c.Timeout == 0 {
+			timeout = time.Second * 15
+		} else {
+			timeout = c.Timeout
+		}
 
 	case core.ModePassiveConsumer:
 		// pushing frames to remote RTSP Client (ex VLC)
 		timeout = time.Second * 60
 
 	default:
-		return fmt.Errorf("wrong RTSP conn mode: %d", c.mode)
+		return fmt.Errorf("wrong RTSP conn mode: %d", mode)
 	}
 
-	for c.state != StateNone {
-		ts := time.Now()
+	for i, udpConn := range udpConns {
+		go c.handleUDPData(udpConn, byte(i))
+	}
 
-		if err = c.conn.SetReadDeadline(ts.Add(timeout)); err != nil {
+	if timeout <= 0 {
+		_ = conn.SetReadDeadline(time.Time{})
+	}
+
+	for c.state.Load() != StateNone {
+		if timeout > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		}
+
+		if err = c.handleTCPData(reader); err != nil {
 			return
-		}
-
-		// we can read:
-		// 1. RTP interleaved: `$` + 1B channel number + 2B size
-		// 2. RTSP response:   RTSP/1.0 200 OK
-		// 3. RTSP request:    OPTIONS ...
-		var buf4 []byte // `$` + 1B channel number + 2B size
-		buf4, err = c.reader.Peek(4)
-		if err != nil {
-			return
-		}
-
-		var channelID byte
-		var size uint16
-
-		if buf4[0] != '$' {
-			switch string(buf4) {
-			case "RTSP":
-				var res *tcp.Response
-				if res, err = c.ReadResponse(); err != nil {
-					return
-				}
-				c.Fire(res)
-				// for playing backchannel only after OK response on play
-				c.playOK = true
-				continue
-
-			case "OPTI", "TEAR", "DESC", "SETU", "PLAY", "PAUS", "RECO", "ANNO", "GET_", "SET_":
-				var req *tcp.Request
-				if req, err = c.ReadRequest(); err != nil {
-					return
-				}
-				c.Fire(req)
-				if req.Method == MethodOptions {
-					res := &tcp.Response{Request: req}
-					if err = c.WriteResponse(res); err != nil {
-						return
-					}
-				}
-				continue
-
-			default:
-				c.Fire("RTSP wrong input")
-
-				for i := 0; ; i++ {
-					// search next start symbol
-					if _, err = c.reader.ReadBytes('$'); err != nil {
-						return err
-					}
-
-					if channelID, err = c.reader.ReadByte(); err != nil {
-						return err
-					}
-
-					// TODO: better check maximum good channel ID
-					if channelID >= 20 {
-						continue
-					}
-
-					buf4 = make([]byte, 2)
-					if _, err = io.ReadFull(c.reader, buf4); err != nil {
-						return err
-					}
-
-					// check if size good for RTP
-					size = binary.BigEndian.Uint16(buf4)
-					if size <= 1500 {
-						break
-					}
-
-					// 10 tries to find good packet
-					if i >= 10 {
-						return fmt.Errorf("RTSP wrong input")
-					}
-				}
-			}
-		} else {
-			// hope that the odd channels are always RTCP
-			channelID = buf4[1]
-
-			// get data size
-			size = binary.BigEndian.Uint16(buf4[2:])
-
-			// skip 4 bytes from c.reader.Peek
-			if _, err = c.reader.Discard(4); err != nil {
-				return
-			}
-		}
-
-		// init memory for data
-		buf := make([]byte, size)
-		if _, err = io.ReadFull(c.reader, buf); err != nil {
-			return
-		}
-
-		c.recv += int(size)
-
-		if channelID&1 == 0 {
-			packet := &rtp.Packet{}
-			if err = packet.Unmarshal(buf); err != nil {
-				return
-			}
-
-			for _, receiver := range c.receivers {
-				if receiver.ID == channelID {
-					receiver.WriteRTP(packet)
-					break
-				}
-			}
-		} else {
-			msg := &RTCP{Channel: channelID}
-
-			if err = msg.Header.Unmarshal(buf); err != nil {
-				continue
-			}
-
-			msg.Packets, err = rtcp.Unmarshal(buf)
-			if err != nil {
-				continue
-			}
-
-			c.Fire(msg)
-		}
-
-		if keepaliveDT != 0 && ts.After(keepaliveTS) {
-			req := &tcp.Request{Method: MethodOptions, URL: c.URL}
-			if err = c.WriteRequest(req); err != nil {
-				return
-			}
-
-			keepaliveTS = ts.Add(keepaliveDT)
 		}
 	}
 
 	return
+}
+
+func (c *Conn) handleKeepalive(ctx context.Context, d time.Duration) {
+	ticker := time.NewTicker(d)
+	for {
+		select {
+		case <-ticker.C:
+			req := &tcp.Request{Method: MethodOptions, URL: c.URL}
+			if err := c.WriteRequest(req); err != nil {
+				return
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *Conn) handleUDPData(conn *net.UDPConn, channel byte) {
+	// TODO: handle timeouts and drop TCP connection after any error
+
+	for {
+		// TP-Link Tapo camera has crazy 10000 bytes packet size
+		buf := make([]byte, 10240)
+
+		n, _, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+
+		if err = c.handleRawPacket(channel, buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func (c *Conn) handleTCPData(reader *bufio.Reader) error {
+	// we can read:
+	// 1. RTP interleaved: `$` + 1B channel number + 2B size
+	// 2. RTSP response:   RTSP/1.0 200 OK
+	// 3. RTSP request:    OPTIONS ...
+	var buf4 []byte // `$` + 1B channel number + 2B size
+	var err error
+
+	buf4, err = reader.Peek(4)
+	if err != nil {
+		return err
+	}
+
+	var channel byte
+	var size uint16
+
+	if buf4[0] != '$' {
+		switch string(buf4) {
+		case "RTSP":
+			var res *tcp.Response
+			if res, err = tcp.ReadResponse(reader); err != nil {
+				return err
+			}
+			c.Fire(res)
+			// for playing backchannel only after OK response on play
+			c.playOK.Store(true)
+			return nil
+
+		case "OPTI", "TEAR", "DESC", "SETU", "PLAY", "PAUS", "RECO", "ANNO", "GET_", "SET_":
+			var req *tcp.Request
+			if req, err = tcp.ReadRequest(reader); err != nil {
+				return err
+			}
+			c.Fire(req)
+			if req.Method == MethodOptions {
+				res := &tcp.Response{Request: req}
+				if err = c.WriteResponse(res); err != nil {
+					return err
+				}
+			}
+			return nil
+
+		default:
+			c.Fire("RTSP wrong input")
+
+			for i := 0; ; i++ {
+				// search next start symbol
+				if _, err = reader.ReadBytes('$'); err != nil {
+					return err
+				}
+
+				if channel, err = reader.ReadByte(); err != nil {
+					return err
+				}
+
+				// TODO: better check maximum good channel ID
+				if channel >= 20 {
+					continue
+				}
+
+				buf4 = make([]byte, 2)
+				if _, err = io.ReadFull(reader, buf4); err != nil {
+					return err
+				}
+
+				// check if size good for RTP
+				size = binary.BigEndian.Uint16(buf4)
+				if size <= 1500 {
+					break
+				}
+
+				// 10 tries to find good packet
+				if i >= 10 {
+					return fmt.Errorf("RTSP wrong input")
+				}
+			}
+		}
+	} else {
+		// hope that the odd channels are always RTCP
+		channel = buf4[1]
+
+		// get data size
+		size = binary.BigEndian.Uint16(buf4[2:])
+
+		// skip 4 bytes from Peek
+		if _, err = reader.Discard(4); err != nil {
+			return err
+		}
+	}
+
+	// init memory for data
+	buf := make([]byte, size)
+	if _, err = io.ReadFull(reader, buf); err != nil {
+		return err
+	}
+
+	c.Recv += int(size)
+
+	return c.handleRawPacket(channel, buf)
+}
+
+func (c *Conn) handleRawPacket(channel byte, buf []byte) error {
+	if channel&1 == 0 {
+		packet := &rtp.Packet{}
+		if err := packet.Unmarshal(buf); err != nil {
+			return err
+		}
+		if c.keyframeChan.Load() == uint32(channel) {
+			c.keyframeSSRC.Store(packet.SSRC)
+		}
+
+		for _, receiver := range c.Receivers {
+			if receiver.ID == channel {
+				receiver.WriteRTP(packet)
+				break
+			}
+		}
+	} else {
+		msg := &RTCP{Channel: channel}
+
+		if err := msg.Header.Unmarshal(buf); err != nil {
+			return nil
+		}
+
+		//var err error
+		//msg.Packets, err = rtcp.Unmarshal(buf)
+		//if err != nil {
+		//	return nil
+		//}
+
+		c.Fire(msg)
+	}
+
+	return nil
 }
 
 func (c *Conn) WriteRequest(req *tcp.Request) error {
@@ -296,6 +377,12 @@ func (c *Conn) WriteRequest(req *tcp.Request) error {
 		req.Header.Set("Session", c.session)
 	}
 
+	// ONVIF Streaming Specification 5.3.1 requires the backchannel tag in
+	// requests that use this feature.
+	if c.Backchannel {
+		req.Header.Set("Require", "www.onvif.org/ver20/backchannel")
+	}
+
 	if req.Body != nil {
 		val := strconv.Itoa(len(req.Body))
 		req.Header.Set("Content-Length", val)
@@ -303,15 +390,11 @@ func (c *Conn) WriteRequest(req *tcp.Request) error {
 
 	c.Fire(req)
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(Timeout)); err != nil {
-		return err
-	}
-
-	return req.Write(c.conn)
+	return c.write([]byte(req.String()))
 }
 
 func (c *Conn) ReadRequest() (*tcp.Request, error) {
-	if err := c.conn.SetReadDeadline(time.Now().Add(Timeout)); err != nil {
+	if err := c.conn.SetReadDeadline(time.Now().Add(core.ConnDeadline)); err != nil {
 		return nil, err
 	}
 	return tcp.ReadRequest(c.reader)
@@ -333,7 +416,7 @@ func (c *Conn) WriteResponse(res *tcp.Response) error {
 	if res.Request != nil && res.Request.Header != nil {
 		seq := res.Request.Header.Get("CSeq")
 		if seq != "" {
-			res.Header.Set("CSeq", seq)
+			res.Header["CSeq"] = []string{seq}
 		}
 	}
 
@@ -352,16 +435,40 @@ func (c *Conn) WriteResponse(res *tcp.Response) error {
 
 	c.Fire(res)
 
-	if err := c.conn.SetWriteDeadline(time.Now().Add(Timeout)); err != nil {
-		return err
-	}
-
-	return res.Write(c.conn)
+	return c.write([]byte(res.String()))
 }
 
 func (c *Conn) ReadResponse() (*tcp.Response, error) {
-	if err := c.conn.SetReadDeadline(time.Now().Add(Timeout)); err != nil {
+	return readResponse(c.conn, c.reader)
+}
+
+func readResponse(conn net.Conn, reader *bufio.Reader) (*tcp.Response, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(core.ConnDeadline)); err != nil {
 		return nil, err
 	}
-	return tcp.ReadResponse(c.reader)
+	return tcp.ReadResponse(reader)
+}
+
+// write sends one whole RTSP message or interleaved RTP batch.
+// A failed or short write leaves part of a message on the wire. Anything sent
+// after it would be read by the peer as the missing tail and break its framing,
+// so the connection is closed instead.
+func (c *Conn) write(b []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	err := c.conn.SetWriteDeadline(time.Now().Add(core.ConnDeadline))
+
+	if err == nil {
+		var n int
+		n, err = c.conn.Write(b)
+		if err == nil && n < len(b) {
+			err = io.ErrShortWrite
+		}
+	}
+
+	if err != nil {
+		_ = c.conn.Close()
+	}
+	return err
 }

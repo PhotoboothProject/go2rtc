@@ -17,12 +17,17 @@ type Media struct {
 	Codecs    []*Codec `json:"codecs,omitempty"`
 
 	ID string `json:"id,omitempty"` // MID for WebRTC, Control for RTSP
+
+	// AllowTranscode lets the destination accept a compatible input format
+	// that differs from its advertised codecs. AddTrack must perform the
+	// conversion. This is a local capability, not part of SDP.
+	AllowTranscode bool `json:"-"`
 }
 
 func (m *Media) String() string {
 	s := fmt.Sprintf("%s, %s", m.Kind, m.Direction)
 	for _, codec := range m.Codecs {
-		name := codec.Text()
+		name := codec.String()
 
 		if strings.Contains(s, name) {
 			continue
@@ -56,7 +61,7 @@ func (m *Media) MatchMedia(remote *Media) (codec, remoteCodec *Codec) {
 
 	for _, codec = range m.Codecs {
 		for _, remoteCodec = range remote.Codecs {
-			if codec.Match(remoteCodec) {
+			if m.matchCodec(codec, remoteCodec) {
 				return
 			}
 		}
@@ -67,11 +72,19 @@ func (m *Media) MatchMedia(remote *Media) (codec, remoteCodec *Codec) {
 
 func (m *Media) MatchCodec(remote *Codec) *Codec {
 	for _, codec := range m.Codecs {
-		if codec.Match(remote) {
+		if m.matchCodec(codec, remote) {
 			return codec
 		}
 	}
 	return nil
+}
+
+// An audio destination with an unspecified rate accepts the input format.
+// Preserve the original match for concrete formats and capability probes.
+func (m *Media) matchCodec(codec, remote *Codec) bool {
+	return codec.Match(remote) ||
+		m.Kind == KindAudio && m.Direction == DirectionSendonly &&
+			codec.ClockRate == 0 && remote.Match(codec)
 }
 
 func (m *Media) MatchAll() bool {
@@ -92,7 +105,7 @@ func (m *Media) Equal(media *Media) bool {
 
 func GetKind(name string) string {
 	switch name {
-	case CodecH264, CodecH265, CodecVP8, CodecVP9, CodecAV1, CodecJPEG:
+	case CodecH264, CodecH265, CodecVP8, CodecVP9, CodecAV1, CodecJPEG, CodecRAW:
 		return KindVideo
 	case CodecPCMU, CodecPCMA, CodecAAC, CodecOpus, CodecG722, CodecMP3, CodecPCM, CodecPCML, CodecELD, CodecFLAC:
 		return KindAudio
@@ -124,9 +137,13 @@ func MarshalSDP(name string, medias []*Media) ([]byte, error) {
 
 		codec := media.Codecs[0]
 
-		name := codec.Name
-		if name == CodecELD {
+		switch codec.Name {
+		case CodecELD:
 			name = CodecAAC
+		case CodecPCML:
+			name = CodecPCM // beacuse we using pcm.LittleToBig for RTSP server
+		default:
+			name = codec.Name
 		}
 
 		md := &sdp.MediaDescription{
@@ -135,7 +152,11 @@ func MarshalSDP(name string, medias []*Media) ([]byte, error) {
 				Protos: []string{"RTP", "AVP"},
 			},
 		}
-		md.WithCodec(codec.PayloadType, name, codec.ClockRate, codec.Channels, codec.FmtpLine)
+		md.WithCodec(codec.PayloadType, name, codec.ClockRate, uint16(codec.Channels), codec.FmtpLine)
+
+		if media.Direction != "" {
+			md.WithPropertyAttribute(media.Direction)
+		}
 
 		if media.ID != "" {
 			md.WithValueAttribute("control", media.ID)

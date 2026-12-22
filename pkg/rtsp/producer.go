@@ -3,6 +3,7 @@ package rtsp
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 )
@@ -10,7 +11,7 @@ import (
 func (c *Conn) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
 	core.Assert(media.Direction == core.DirectionRecvonly)
 
-	for _, track := range c.receivers {
+	for _, track := range c.Receivers {
 		if track.Codec == codec {
 			return track, nil
 		}
@@ -19,22 +20,37 @@ func (c *Conn) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, e
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 
-	if c.state == StatePlay {
-		if err := c.Reconnect(); err != nil {
+	var channel byte
+
+	switch c.mode {
+	case core.ModeActiveProducer:
+		if c.state.Load() == StatePlay {
+			if err := c.Reconnect(); err != nil {
+				return nil, err
+			}
+		}
+
+		var err error
+		channel, err = c.SetupMedia(media)
+		if err != nil {
 			return nil, err
 		}
-	}
 
-	channel, err := c.SetupMedia(media)
-	if err != nil {
-		return nil, err
+		c.state.Store(StateSetup)
+	case core.ModePassiveConsumer:
+		// Backchannel
+		channel = byte(len(c.Senders)) * 2
+	default:
+		return nil, errors.New("rtsp: wrong mode for GetTrack")
 	}
-
-	c.state = StateSetup
 
 	track := core.NewReceiver(media, codec)
 	track.ID = channel
-	c.receivers = append(c.receivers, track)
+	if c.hasKeyframe() && media.Kind == core.KindVideo {
+		c.keyframeChan.Store(uint32(channel))
+		track.OnKeyframe(c.RequestKeyframe)
+	}
+	c.Receivers = append(c.Receivers, track)
 
 	return track, nil
 }
@@ -46,7 +62,7 @@ func (c *Conn) Start() (err error) {
 		ok := false
 
 		c.stateMu.Lock()
-		switch c.state {
+		switch c.state.Load() {
 		case StateNone:
 			err = nil
 		case StateConn:
@@ -62,7 +78,7 @@ func (c *Conn) Start() (err error) {
 			}
 
 			if err == nil {
-				c.state = StatePlay
+				c.state.Store(StatePlay)
 				ok = true
 			}
 		}
@@ -81,47 +97,48 @@ func (c *Conn) Start() (err error) {
 }
 
 func (c *Conn) Stop() (err error) {
-	for _, receiver := range c.receivers {
+	for _, receiver := range c.Receivers {
 		receiver.Close()
 	}
-	for _, sender := range c.senders {
+	for _, sender := range c.Senders {
 		sender.Close()
 	}
 
 	c.stateMu.Lock()
-	if c.state != StateNone {
-		c.state = StateNone
+	if c.state.Load() != StateNone {
+		c.state.Store(StateNone)
 		err = c.Close()
 	}
+	c.stopBackchannel()
 	c.stateMu.Unlock()
 
 	return
 }
 
 func (c *Conn) MarshalJSON() ([]byte, error) {
-	info := &core.Info{
-		Type:      "RTSP " + c.mode.String(),
-		SDP:       c.sdp,
-		UserAgent: c.UserAgent,
-		Medias:    c.Medias,
-		Receivers: c.receivers,
-		Senders:   c.senders,
-		Recv:      c.recv,
-		Send:      c.send,
-	}
+	return json.Marshal(c.Connection)
+}
 
-	if c.URL != nil {
-		info.URL = c.URL.String()
-	}
-	if c.conn != nil {
-		info.RemoteAddr = c.conn.RemoteAddr().String()
-	}
-
-	return json.Marshal(info)
+// pruneSenders closes and forgets detached senders in the main session.
+// Closing a receiver detaches its children but does not close their queues.
+// Keep the negotiated transport: it can be reused until the session ends.
+// Caller must serialize track changes, as for AddTrack and Reconnect.
+func (c *Conn) pruneSenders() {
+	c.Senders = slices.DeleteFunc(c.Senders, func(sender *core.Sender) bool {
+		if sender.HasParent() {
+			return false
+		}
+		sender.Close()
+		return true
+	})
 }
 
 func (c *Conn) Reconnect() error {
 	c.Fire("RTSP reconnect")
+
+	// Restore only tracks that are still attached. In particular, do not
+	// reserve the camera speaker again for a disconnected microphone.
+	c.pruneSenders()
 
 	// close current session
 	_ = c.Close()
@@ -135,12 +152,17 @@ func (c *Conn) Reconnect() error {
 	}
 
 	// restore previous medias
-	for _, receiver := range c.receivers {
+	for _, receiver := range c.Receivers {
 		if _, err := c.SetupMedia(receiver.Media); err != nil {
 			return err
 		}
 	}
-	for _, sender := range c.senders {
+	for _, sender := range c.Senders {
+		// Multiple microphones may share the same backchannel media.
+		// Restore its transport only once in the new session.
+		if _, ok := c.setupChannels[sender.Media]; ok {
+			continue
+		}
 		if _, err := c.SetupMedia(sender.Media); err != nil {
 			return err
 		}

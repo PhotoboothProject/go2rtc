@@ -8,39 +8,40 @@ import (
 	"strings"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
-	"github.com/AlexxIT/go2rtc/pkg/tcp"
+	"github.com/AlexxIT/go2rtc/pkg/flv"
+	"github.com/AlexxIT/go2rtc/pkg/xnet"
 )
 
-func DialPlay(rawURL string) (core.Producer, error) {
+func DialPlay(rawURL string) (*flv.Producer, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
 
-	conn, err := tcp.Dial(u, core.ConnDialTimeout)
+	conn, err := xnet.Dial(u, core.ConnDialTimeout)
 	if err != nil {
 		return nil, err
 	}
 
-	rtmpConn, err := NewClient(conn, u)
+	client, err := NewClient(conn, u)
 	if err != nil {
 		return nil, err
 	}
 
-	if err = rtmpConn.play(); err != nil {
+	if err = client.play(); err != nil {
 		return nil, err
 	}
 
-	return rtmpConn.Producer()
+	return client.Producer()
 }
 
-func DialPublish(rawURL string) (io.Writer, error) {
+func DialPublish(rawURL string, cons *flv.Consumer) (io.Writer, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
 
-	conn, err := tcp.Dial(u, core.ConnDialTimeout)
+	conn, err := xnet.Dial(u, core.ConnDialTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -54,32 +55,40 @@ func DialPublish(rawURL string) (io.Writer, error) {
 		return nil, err
 	}
 
+	cons.FormatName = "rtmp"
+	cons.Protocol = "rtmp"
+	cons.RemoteAddr = conn.RemoteAddr().String()
+	cons.URL = rawURL
+
 	return client, nil
 }
 
 func NewClient(conn net.Conn, u *url.URL) (*Conn, error) {
 	c := &Conn{
-		url: u.String(),
-
 		conn: conn,
 		rd:   bufio.NewReaderSize(conn, core.BufferSize),
 		wr:   conn,
 
-		chunks: map[uint8]*header{},
+		chunks: map[uint8]*chunk{},
 
 		rdPacketSize: 128,
 		wrPacketSize: 4096, // OBS - 4096, Reolink - 4096
 	}
 
-	if args := strings.Split(u.Path, "/"); len(args) >= 2 {
+	if args := strings.Split(u.RequestURI(), "/"); len(args) >= 2 {
 		c.App = args[1]
-		if len(args) >= 3 {
+		if len(args) == 3 {
 			c.Stream = args[2]
-			if u.RawQuery != "" {
-				c.Stream += "?" + u.RawQuery
-			}
+			u.Path = args[1]
+			u.RawQuery = ""
 		}
 	}
+
+	// The insecure scheme controls TLS verification, not the RTMP tcUrl.
+	if u.Scheme == "rtmpx" {
+		u.Scheme = "rtmps"
+	}
+	c.url = u.String()
 
 	if err := c.clienHandshake(); err != nil {
 		return nil, err

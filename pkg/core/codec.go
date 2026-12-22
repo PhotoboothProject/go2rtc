@@ -1,7 +1,7 @@
 package core
 
 import (
-	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,39 +13,39 @@ import (
 type Codec struct {
 	Name        string // H264, PCMU, PCMA, opus...
 	ClockRate   uint32 // 90000, 8000, 16000...
-	Channels    uint16 // 0, 1, 2
+	Channels    uint8  // 0, 1, 2
 	FmtpLine    string
 	PayloadType uint8
 }
 
-func (c *Codec) String() string {
-	s := fmt.Sprintf("%d %s", c.PayloadType, c.Name)
-	if c.ClockRate != 0 && c.ClockRate != 90000 {
-		s = fmt.Sprintf("%s/%d", s, c.ClockRate)
-	}
-	if c.Channels > 0 {
-		s = fmt.Sprintf("%s/%d", s, c.Channels)
-	}
-	return s
+// CodecJSON controls codec serialization. Set it during application initialization,
+// before any goroutines marshal codecs.
+var CodecJSON = func(c *Codec) ([]byte, error) {
+	return json.Marshal(c.String())
 }
 
-func (c *Codec) Text() string {
-	switch c.Name {
-	case CodecH264:
-		if profile := DecodeH264(c.FmtpLine); profile != "" {
-			return "H.264 " + profile
-		}
-		return c.Name
-	}
+func (c *Codec) MarshalJSON() ([]byte, error) {
+	return CodecJSON(c)
+}
 
-	s := c.Name
+// SampleRate is the PCM sample rate of an audio codec. G.722 uses an
+// 8000 Hz RTP clock even though its audio is sampled at 16000 Hz (RFC 3551).
+func (c *Codec) SampleRate() uint32 {
+	if c.Name == CodecG722 {
+		return 16000
+	}
+	return c.ClockRate
+}
+
+func (c *Codec) String() (s string) {
+	s = c.Name
 	if c.ClockRate != 0 && c.ClockRate != 90000 {
-		s += "/" + strconv.Itoa(int(c.ClockRate))
+		s += fmt.Sprintf("/%d", c.ClockRate)
 	}
 	if c.Channels > 0 {
-		s += "/" + strconv.Itoa(int(c.Channels))
+		s += fmt.Sprintf("/%d", c.Channels)
 	}
-	return s
+	return
 }
 
 func (c *Codec) IsRTP() bool {
@@ -96,26 +96,41 @@ func UnmarshalCodec(md *sdp.MediaDescription, payloadType string) *Codec {
 	c := &Codec{PayloadType: byte(Atoi(payloadType))}
 
 	for _, attr := range md.Attributes {
+		pt, value, ok := strings.Cut(attr.Value, " ")
+		if !ok || pt != payloadType {
+			continue
+		}
+
 		switch {
-		case c.Name == "" && attr.Key == "rtpmap" && strings.HasPrefix(attr.Value, payloadType):
-			i := strings.IndexByte(attr.Value, ' ')
-			ss := strings.Split(attr.Value[i+1:], "/")
+		case c.Name == "" && attr.Key == "rtpmap":
+			ss := strings.Split(value, "/")
+			if len(ss) < 2 || len(ss) > 3 || ss[0] == "" {
+				continue
+			}
+
+			// fix tailing space: `a=rtpmap:96 H264/90000 `
+			rate, err := strconv.ParseUint(strings.TrimRightFunc(ss[1], unicode.IsSpace), 10, 32)
+			if err != nil || rate == 0 {
+				continue
+			}
 
 			c.Name = strings.ToUpper(ss[0])
-			// fix tailing space: `a=rtpmap:96 H264/90000 `
-			c.ClockRate = uint32(Atoi(strings.TrimRightFunc(ss[1], unicode.IsSpace)))
+			c.ClockRate = uint32(rate)
 
 			if len(ss) == 3 && ss[2] == "2" {
 				c.Channels = 2
 			}
-		case c.FmtpLine == "" && attr.Key == "fmtp" && strings.HasPrefix(attr.Value, payloadType):
-			if i := strings.IndexByte(attr.Value, ' '); i > 0 {
-				c.FmtpLine = attr.Value[i+1:]
-			}
+		case c.FmtpLine == "" && attr.Key == "fmtp":
+			c.FmtpLine = value
 		}
 	}
 
-	if c.Name == "" {
+	switch c.Name {
+	case "PCM":
+		// https://www.reddit.com/r/Hikvision/comments/17elxex/comment/k642g2r/
+		// check pkg/rtsp/rtsp_test.go TestHikvisionPCM
+		c.Name = CodecPCML
+	case "":
 		// https://en.wikipedia.org/wiki/RTP_payload_formats
 		switch payloadType {
 		case "0":
@@ -123,6 +138,9 @@ func UnmarshalCodec(md *sdp.MediaDescription, payloadType string) *Codec {
 			c.ClockRate = 8000
 		case "8":
 			c.Name = CodecPCMA
+			c.ClockRate = 8000
+		case "9":
+			c.Name = CodecG722
 			c.ClockRate = 8000
 		case "10":
 			c.Name = CodecPCM
@@ -181,25 +199,46 @@ func UnmarshalCodec(md *sdp.MediaDescription, payloadType string) *Codec {
 	return c
 }
 
-func DecodeH264(fmtp string) string {
-	if ps := Between(fmtp, "sprop-parameter-sets=", ","); ps != "" {
-		if sps, _ := base64.StdEncoding.DecodeString(ps); len(sps) >= 4 {
-			var profile string
-			switch sps[1] {
-			case 0x42:
-				profile = "Baseline"
-			case 0x4D:
-				profile = "Main"
-			case 0x58:
-				profile = "Extended"
-			case 0x64:
-				profile = "High"
-			default:
-				profile = fmt.Sprintf("0x%02X", sps[1])
-			}
+func ParseCodecString(s string) *Codec {
+	var codec Codec
 
-			return fmt.Sprintf("%s %d.%d", profile, sps[3]/10, sps[3]%10)
-		}
+	ss := strings.Split(s, "/")
+	switch strings.ToLower(ss[0]) {
+	case "pcm_s16be", "s16be", "pcm":
+		codec.Name = CodecPCM
+	case "pcm_s16le", "s16le", "pcml":
+		codec.Name = CodecPCML
+	case "pcm_alaw", "alaw", "pcma", "g711a":
+		codec.Name = CodecPCMA
+	case "pcm_mulaw", "mulaw", "pcmu", "g711u":
+		codec.Name = CodecPCMU
+	case "g722", "adpcm_g722":
+		codec.Name = CodecG722
+		codec.ClockRate = 8000
+	case "aac", "mpeg4-generic":
+		codec.Name = CodecAAC
+	case "opus":
+		codec.Name = CodecOpus
+	case "flac":
+		codec.Name = CodecFLAC
+	default:
+		return nil
 	}
-	return ""
+
+	if len(ss) >= 2 && ss[1] != "" {
+		rate, err := strconv.Atoi(ss[1])
+		if err != nil || rate < 0 || uint64(rate) > 0xFFFFFFFF {
+			return nil
+		}
+		codec.ClockRate = uint32(rate)
+	}
+	if len(ss) >= 3 && ss[2] != "" {
+		channels, err := strconv.Atoi(ss[2])
+		if err != nil || channels < 0 || channels > 255 {
+			return nil
+		}
+		codec.Channels = uint8(channels)
+	}
+
+	return &codec
 }

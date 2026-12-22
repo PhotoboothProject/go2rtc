@@ -9,12 +9,12 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/h264"
 	"github.com/AlexxIT/go2rtc/pkg/h265"
-	"github.com/AlexxIT/go2rtc/pkg/pcm"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 	"github.com/pion/rtp"
 )
 
 type Consumer struct {
-	core.SuperConsumer
+	core.Connection
 	wr    *core.WriteBuffer
 	muxer *Muxer
 	mu    sync.Mutex
@@ -47,15 +47,34 @@ func NewConsumer(medias []*core.Media) *Consumer {
 		}
 	}
 
-	cons := &Consumer{
-		muxer: &Muxer{},
-		wr:    core.NewWriteBuffer(nil),
+	// AAC and FLAC without a sample rate describe output capabilities.
+	// Allow native encoding when no compatible source codec can be copied.
+	for _, media := range medias {
+		if media.Kind != core.KindAudio {
+			continue
+		}
+		for _, codec := range media.Codecs {
+			if (codec.Name == core.CodecFLAC || codec.Name == core.CodecAAC) && codec.ClockRate == 0 {
+				media.AllowTranscode = true
+				break
+			}
+		}
 	}
-	cons.Medias = medias
-	return cons
+
+	wr := core.NewWriteBuffer(nil)
+	return &Consumer{
+		Connection: core.Connection{
+			ID:         core.NewID(),
+			FormatName: "mp4",
+			Medias:     medias,
+			Transport:  wr,
+		},
+		muxer: &Muxer{},
+		wr:    wr,
+	}
 }
 
-func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiver) error {
+func (c *Consumer) AddTrack(media *core.Media, dst *core.Codec, track *core.Receiver) error {
 	trackID := byte(len(c.Senders))
 
 	codec := track.Codec.Clone()
@@ -125,24 +144,47 @@ func (c *Consumer) AddTrack(media *core.Media, _ *core.Codec, track *core.Receiv
 			c.mu.Unlock()
 		}
 
-		switch track.Codec.Name {
-		case core.CodecAAC:
-			if track.Codec.IsRTP() {
-				handler.Handler = aac.RTPDepay(handler.Handler)
-			}
-		case core.CodecOpus, core.CodecMP3: // no changes
-		case core.CodecPCMA, core.CodecPCMU, core.CodecPCM, core.CodecPCML:
-			codec.Name = core.CodecFLAC
-			if codec.Channels == 2 {
-				// hacky way for support two channels audio
-				codec.Channels = 1
-				codec.ClockRate *= 2
-			}
-			handler.Handler = pcm.FLACEncoder(track.Codec.Name, codec.ClockRate, handler.Handler)
-
-		default:
-			handler.Handler = nil
+		src := track.Codec
+		if dst == nil || dst.Name == core.CodecAny || dst.Name == core.CodecAll {
+			dst = src
 		}
+
+		// MP4 uses FLAC to carry PCM, G.711 and G.722 audio.
+		// Preserve the source sample rate and channel count.
+		switch dst.Name {
+		case core.CodecG722, core.CodecPCM, core.CodecPCML, core.CodecPCMA, core.CodecPCMU:
+			dst = &core.Codec{Name: core.CodecFLAC}
+		}
+
+		// Copy supported audio codecs without reencoding. AAC needs raw
+		// access units in MP4, so remove RTP packetization if necessary.
+		if transcode.CanCopy(dst, src) {
+			switch src.Name {
+			case core.CodecAAC:
+				if src.IsRTP() {
+					handler.Handler = aac.RTPDepay(src, handler.Handler)
+				}
+			case core.CodecOpus, core.CodecMP3: // no changes
+			default:
+				handler.Handler = nil
+			}
+			break
+		}
+
+		// Resolve the requested output to a concrete AAC or FLAC format.
+		out := transcode.OutputCodec(dst, src)
+		if out == nil {
+			return errors.New("mp4: unsupported audio conversion")
+		}
+
+		// Update the cloned codec in place: the sender already references it,
+		// and the muxer must describe the encoded audio, not the input.
+		*codec = *out
+		// MP4 stores raw AAC access units, never RTP AU headers.
+		if codec.Name == core.CodecAAC {
+			codec.PayloadType = core.PayloadTypeRAW
+		}
+		handler.Handler = transcode.Handler(codec, src, handler.Handler)
 	}
 
 	if handler.Handler == nil {
@@ -181,9 +223,4 @@ func (c *Consumer) WriteTo(wr io.Writer) (int64, error) {
 	}
 
 	return c.wr.WriteTo(wr)
-}
-
-func (c *Consumer) Stop() error {
-	_ = c.SuperConsumer.Close()
-	return c.wr.Close()
 }

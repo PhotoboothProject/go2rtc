@@ -6,19 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/rpc"
 	"net/url"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
 
+
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/roborock/iot"
 	"github.com/AlexxIT/go2rtc/pkg/webrtc"
-	pion "github.com/pion/webrtc/v3"
+	pion "github.com/pion/webrtc/v4"
 )
 
+var preHashedPin = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// Deprecated: should be rewritten to core.Connection
 type Client struct {
 	core.Listener
 
@@ -35,8 +39,15 @@ type Client struct {
 	backchannel bool
 }
 
-func NewClient(url string) *Client {
-	return &Client{url: url}
+func Dial(rawURL string) (*Client, error) {
+	client := &Client{url: rawURL}
+	if err := client.Dial(); err != nil {
+		return nil, err
+	}
+	if err := client.Connect(); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 func (c *Client) Dial() error {
@@ -49,9 +60,13 @@ func (c *Client) Dial() error {
 		return err
 	}
 
-	c.pin = u.Query().Get("pin")
-	if c.pin != "" {
-		c.pin = fmt.Sprintf("%x", md5.Sum([]byte(c.pin)))
+	if c.pin = u.Query().Get("pin"); c.pin != "" {		
+		// A 32-char lowercase hex pin is already the MD5 homesec
+		// password (pre-hashed credential); pass it through instead
+		// of hashing it a second time.
+		if !preHashedPin.MatchString(c.pin) {
+			c.pin = fmt.Sprintf("%x", md5.Sum([]byte(c.pin)))
+		}
 		return c.CheckHomesecPassword()
 	}
 
@@ -104,8 +119,10 @@ func (c *Client) Connect() error {
 	var sendOffer sync.WaitGroup
 
 	c.conn = webrtc.NewConn(pc)
-	c.conn.Desc = "Roborock"
+	c.conn.FormatName = "roborock"
 	c.conn.Mode = core.ModeActiveProducer
+	c.conn.Protocol = "mqtt"
+	c.conn.URL = c.url
 	c.conn.Listen(func(msg any) {
 		switch msg := msg.(type) {
 		case *pion.ICECandidate:
@@ -138,7 +155,7 @@ func (c *Client) Connect() error {
 	}
 
 	offer := pc.LocalDescription()
-	log.Printf("[roborock] offer\n%s", offer.SDP)
+	//log.Printf("[roborock] offer\n%s", offer.SDP)
 	if err = c.SendSDPtoRobot(offer); err != nil {
 		return err
 	}
@@ -151,7 +168,7 @@ func (c *Client) Connect() error {
 		time.Sleep(time.Second)
 
 		if desc, _ := c.GetDeviceSDP(); desc != nil {
-			log.Printf("[roborock] answer\n%s", desc.SDP)
+			//log.Printf("[roborock] answer\n%s", desc.SDP)
 			if err = c.conn.SetAnswer(desc.SDP); err != nil {
 				return err
 			}
